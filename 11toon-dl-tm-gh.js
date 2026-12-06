@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         11toon downloader
 // @namespace    http://tampermonkey.net/
-// @version      0.2.3
+// @version      0.2.4
 // @description  try to take over the world!
 // @author       anemochore
 // @match        http*://*/bbs/board.php?bo_table=toons*
@@ -17,6 +17,7 @@
 //v0.2.1: migrate to github
 //v0.2.2: fix minor issues
 //v0.2.3: validate, throttle, and retry downloads; report failures -> retrying is not really validated yet
+//v0.2.4: use https instead of http and backup list first
 
 /* 사용법:
 일일툰에서 이미지를 받는 스크립트야.
@@ -33,7 +34,7 @@ init();
 
 function init() {
   const container = document.querySelector('ul#comic-episode-list');
-  if (!container) return;
+  if (!container) return;  // 조용히 종료
 
   console2.log('initializing... please wait...');
 
@@ -72,6 +73,7 @@ async function main(maxDelay = 0) {
   .replace(/^\.\//, location.origin + '/bbs/'));  //상대주소는 절대주소로.
   const downloadFailures = [];
   let totalRetryCount = 0;
+  let backupImageCount = 0;
 
   //load each ep in sequence and get imgs asynchronously and add them to zip
   let i;
@@ -89,17 +91,49 @@ async function main(maxDelay = 0) {
       const title = doc.querySelector('h1').innerText.trim();
       if (epTitles[i].includes('…')) epTitles[i] = title;  //목록에서 제목이 축약되었을 경우 실제 문서 제목으로 대체
 
-      //script 문자열로 파싱
-      const imgUrls = JSON.parse(result.split('var img_list = ').pop().split(';')[0]);
-      for (let [j, imgUrl] of imgUrls.entries()) {
-        if (imgUrl.startsWith('//')) imgUrls[j] = 'http:' + imgUrl;
+      // 기본 목록을 먼저 받고, 실패한 이미지만 백업 목록에서 다시 받는다.
+      const primaryUrls = parseImageList(result, 'img_list');
+      const backupUrls = parseImageList(result, 'img_list_2');
+      const imgUrls = [...(primaryUrls || backupUrls || [])];
+      if (imgUrls.length === 0) {
+        console2.log(`${i+1}/${epUrls.length} 페이지에서 이미지 목록을 찾지 못했어: ${epTitles[i]}`);
+        continue;
       }
 
       //화 단위로 받음
       const performanceStartTime = performance.now();
       const {results, failures, retryCount} = await fetchAll(imgUrls, 'blob');
       totalRetryCount += retryCount;
-      downloadFailures.push(...failures.map(failure => ({...failure, episode: epTitles[i]})));
+      if (!primaryUrls) backupImageCount += results.filter(Boolean).length;
+      let remainingFailures = failures;
+      if (primaryUrls && backupUrls && failures.length > 0) {
+        const fallbackTargets = failures.filter(failure => {
+          const backupUrl = backupUrls[failure.index - 1];
+          return backupUrl && backupUrl !== imgUrls[failure.index - 1];
+        });
+        if (fallbackTargets.length > 0) {
+          console2.spin(`백업 목록으로 이미지 ${fallbackTargets.length}개를 다시 받는 중: ${epTitles[i]}`);
+          const fallbackUrls = fallbackTargets.map(failure => backupUrls[failure.index - 1]);
+          const fallback = await fetchAll(fallbackUrls, 'blob');
+          totalRetryCount += fallbackTargets.length + fallback.retryCount;
+          for (const [k, img] of fallback.results.entries()) {
+            if (img) {
+              const index = fallbackTargets[k].index - 1;
+              results[index] = img;
+              imgUrls[index] = fallbackUrls[k];
+              backupImageCount++;
+            }
+          }
+          const fallbackFailures = new Map(fallback.failures.map(failure => {
+            const index = fallbackTargets[failure.index - 1].index;
+            return [index, {...failure, index}];
+          }));
+          remainingFailures = failures
+            .filter(failure => !results[failure.index - 1])
+            .map(failure => fallbackFailures.get(failure.index) || failure);
+        }
+      }
+      downloadFailures.push(...remainingFailures.map(failure => ({...failure, episode: epTitles[i]})));
       const performanceElapsedTime = performance.now() - performanceStartTime;
       console2.spin(`fetched ${results.filter(el => el).length}/${imgUrls.length} images on ${i+1}/${epUrls.length} sub-pages (${epTitles[i]}). took ${Math.round(performanceElapsedTime)} ms.`);
 
@@ -130,13 +164,29 @@ async function main(maxDelay = 0) {
     if (downloadFailures.length > 0) {
       console2.add(`경고: ${totalRetryCount}번 재시도했고, 이미지 또는 페이지 ${downloadFailures.length}개를 끝내 받지 못했어. ZIP의 _다운로드 실패.txt를 확인해.`);
     }
-    else if (totalRetryCount > 0) {
+    if (backupImageCount > 0) {
+      console2.add(`${backupImageCount}개 이미지는 백업 목록을 사용해 받았어.`);
+    }
+    else if (downloadFailures.length === 0 && totalRetryCount > 0) {
       console2.add(`알림: 일시적 오류로 ${totalRetryCount}번 재시도했지만 이미지는 모두 받았어.`);
     }
   }
   else {
     const detail = downloadFailures.length > 0 ? ` ${downloadFailures.length}개 요청이 모두 실패했어.` : '';
     console2.log(`fetching failed? nothing to download. :(${detail}`);
+  }
+}
+
+function parseImageList(html, name) {
+  const match = html.match(new RegExp(`\\bvar\\s+${name}\\s*=\\s*(\\[[\\s\\S]*?\\])\\s*;`));
+  if (!match) return null;
+  try {
+    const urls = JSON.parse(match[1]);
+    if (!Array.isArray(urls) || urls.length === 0 || urls.some(url => typeof url !== 'string' || !url.trim())) return null;
+    return urls.map(url => url.startsWith('//') ? 'https:' + url : url);
+  } catch (err) {
+    console.warn(`${name} 이미지 목록을 파싱하지 못했어:`, err);
+    return null;
   }
 }
 
